@@ -35,8 +35,8 @@ jobs:
                   applicationId 'com.ajay.watchlog'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName '0.1'
+                  versionCode 2
+                  versionName '0.2'
               }
           }
           EOF
@@ -82,6 +82,10 @@ jobs:
               BluetoothGatt gatt;
               final Handler handler = new Handler(Looper.getMainLooper());
               final ArrayDeque<BluetoothGattCharacteristic> pending = new ArrayDeque<>();
+              final ArrayDeque<Object[]> writes = new ArrayDeque<>();
+              boolean writing, ready;
+              byte[] outgoing;
+              int expected, received;
 
               @Override
               protected void onCreate(Bundle state) {
@@ -102,6 +106,10 @@ jobs:
                   scroll.addView(log);
                   root.addView(connect);
                   root.addView(copy);
+                  Button find = new Button(this);
+                  find.setText("Find watch");
+                  find.setOnClickListener(v -> findWatch());
+                  root.addView(find);
                   root.addView(scroll);
                   setContentView(root);
               }
@@ -130,6 +138,10 @@ jobs:
                   handler.removeCallbacksAndMessages(null);
                   if (gatt != null) { gatt.close(); gatt = null; }
                   scanner = adapter.getBluetoothLeScanner();
+                  ready = false;
+                  writing = false;
+                  outgoing = null;
+                  writes.clear();
                   say("Searching...");
                   scanner.startScan(scanCallback);
                   handler.postDelayed(() -> {
@@ -191,15 +203,83 @@ jobs:
 
                   @Override
                   public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
-                      StringBuilder hex = new StringBuilder();
-                      for (byte b : c.getValue()) hex.append(String.format("%02X ", b & 0xFF));
-                      say(shortId(c) + ": " + hex);
+                      byte[] data = c.getValue().clone();
+                      String id = shortId(c);
+                      handler.post(() -> received(id, data));
+                  }
+
+                  @Override
+                  public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic c, int status) {
+                      handler.post(() -> {
+                          writing = false;
+                          writeNext();
+                      });
                   }
               };
+
+              static String hex(byte[] data) {
+                  StringBuilder out = new StringBuilder();
+                  for (byte b : data) out.append(String.format("%02X ", b & 0xFF));
+                  return out.toString();
+              }
+
+              void send(String id, byte... data) {
+                  writes.add(new Object[]{id, data});
+                  writeNext();
+              }
+
+              void writeNext() {
+                  if (writing || writes.isEmpty() || gatt == null) return;
+                  Object[] item = writes.poll();
+                  BluetoothGattService service = gatt.getService(SERVICE);
+                  if (service == null) return;
+                  BluetoothGattCharacteristic c = service.getCharacteristic(
+                          UUID.fromString(item[0] + "-0000-1000-8000-00807f9b34fb"));
+                  c.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+                  c.setValue((byte[]) item[1]);
+                  writing = gatt.writeCharacteristic(c);
+                  say("Sent " + item[0] + ": " + hex((byte[]) item[1]) + (writing ? "" : "(failed)"));
+              }
+
+              void findWatch() {
+                  if (!ready) {
+                      say("Connect first and wait for Ready.");
+                      return;
+                  }
+                  // SEWear message with id 161 (find watch), sent as chunk 1
+                  outgoing = new byte[]{0x01, 0x00, 0x08, (byte) 0xA1, 0x01};
+                  send("16186f02", new byte[]{0, 0, 0, 0, 1, 0});
+              }
+
+              void received(String id, byte[] d) {
+                  say(id + ": " + hex(d));
+                  boolean control = d.length >= 4 && d[0] == 0 && d[1] == 0;
+                  if (id.equals("16186f02") && control && d[2] == 1) {
+                      if (d[3] == 1 && outgoing != null) {
+                          send("16186f02", outgoing);
+                      } else if (d[3] == 0) {
+                          say("Watch accepted the command.");
+                          outgoing = null;
+                      } else if (d[3] == 2) {
+                          say("Watch is busy. Tap again in a few seconds.");
+                      }
+                  } else if (id.equals("16186f01")) {
+                      if (control && d[2] == 0 && d.length >= 6) {
+                          expected = (d[4] & 0xFF) | ((d[5] & 0xFF) << 8);
+                          received = 0;
+                          send("16186f01", new byte[]{0, 0, 1, 1, 0, 0});
+                      } else if (!control && expected > 0 && ++received == expected) {
+                          expected = 0;
+                          send("16186f01", new byte[]{0, 0, 1, 0, 0, 0});
+                      }
+                  }
+              }
+
 
               void listenNext(BluetoothGatt g) {
                   BluetoothGattCharacteristic c = pending.poll();
                   if (c == null) {
+                      ready = true;
                       say("Ready. Waiting for data...");
                       return;
                   }
