@@ -12,6 +12,11 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+      - name: Keep the same signing key between builds
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: watchlog-debug-key
       - name: Create app source
         run: |
           mkdir -p app/src/main/java/com/ajay/watchlog
@@ -35,8 +40,8 @@ jobs:
                   applicationId 'com.ajay.watchlog'
                   minSdk 26
                   targetSdk 34
-                  versionCode 3
-                  versionName '0.3'
+                  versionCode 4
+                  versionName '0.4'
               }
           }
           EOF
@@ -48,6 +53,15 @@ jobs:
               <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30"/>
               <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation"/>
               <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN"/>
+                      <category android:name="android.intent.category.LAUNCHER"/>
+                  </intent>
+              </queries>
               <application android:label="Watch Log" android:theme="@android:style/Theme.DeviceDefault">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
@@ -55,108 +69,110 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
                   </activity>
+                  <service android:name=".WatchService" android:exported="false" android:foregroundServiceType="connectedDevice"/>
+                  <service android:name=".Listener" android:exported="true"
+                           android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService"/>
+                      </intent-filter>
+                  </service>
               </application>
           </manifest>
           EOF
 
-          cat > app/src/main/java/com/ajay/watchlog/MainActivity.java <<'EOF'
+          cat > app/src/main/java/com/ajay/watchlog/Watch.java <<'EOF'
           package com.ajay.watchlog;
 
-          import android.Manifest;
-          import android.app.Activity;
           import android.bluetooth.*;
           import android.bluetooth.le.*;
-          import android.content.*;
-          import android.content.pm.PackageManager;
+          import android.content.Context;
           import android.os.*;
-          import android.widget.*;
+          import java.io.ByteArrayOutputStream;
           import java.util.*;
 
-          public class MainActivity extends Activity {
+          // Holds the watch connection. All state is touched on the main thread only.
+          public class Watch {
               static final String ADDRESS = "D6:25:12:22:3C:AD";
               static final UUID SERVICE = UUID.fromString("16186f00-0000-1000-8000-00807f9b34fb");
               static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
-              TextView log;
+              static final StringBuilder LOG = new StringBuilder();
+              static Runnable onLog;
+              private static Watch instance;
+
+              static synchronized Watch get(Context context) {
+                  if (instance == null) instance = new Watch(context.getApplicationContext());
+                  return instance;
+              }
+
+              static class Command {
+                  final byte[] body;
+                  final String label;
+                  final boolean secret;
+                  Command(byte[] body, String label, boolean secret) {
+                      this.body = body;
+                      this.label = label;
+                      this.secret = secret;
+                  }
+              }
+
+              final Context context;
+              final Handler handler = new Handler(Looper.getMainLooper());
+              final ArrayDeque<BluetoothGattCharacteristic> toListen = new ArrayDeque<>();
+              final ArrayDeque<Object[]> writes = new ArrayDeque<>();
+              final ArrayDeque<Command> commands = new ArrayDeque<>();
+              final ByteArrayOutputStream reply = new ByteArrayOutputStream();
               BluetoothLeScanner scanner;
               BluetoothGatt gatt;
-              final Handler handler = new Handler(Looper.getMainLooper());
-              final ArrayDeque<BluetoothGattCharacteristic> pending = new ArrayDeque<>();
-              final ArrayDeque<Object[]> writes = new ArrayDeque<>();
+              Command current;
               boolean writing, ready;
-              byte[] outgoing;
-              int expected, received;
-              final java.io.ByteArrayOutputStream reply = new java.io.ByteArrayOutputStream();
+              int expected, received, mtu = 23;
 
-              @Override
-              protected void onCreate(Bundle state) {
-                  super.onCreate(state);
-                  LinearLayout root = new LinearLayout(this);
-                  root.setOrientation(LinearLayout.VERTICAL);
-                  root.setFitsSystemWindows(true);
-                  Button connect = new Button(this);
-                  connect.setText("Connect to watch");
-                  connect.setOnClickListener(v -> start());
-                  Button copy = new Button(this);
-                  copy.setText("Copy log");
-                  copy.setOnClickListener(v -> ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
-                          .setPrimaryClip(ClipData.newPlainText("log", log.getText())));
-                  log = new TextView(this);
-                  log.setTextIsSelectable(true);
-                  ScrollView scroll = new ScrollView(this);
-                  scroll.addView(log);
-                  root.addView(connect);
-                  root.addView(copy);
-                  Button find = new Button(this);
-                  find.setText("Find watch");
-                  find.setOnClickListener(v -> request(161));
-                  root.addView(find);
-                  Button info = new Button(this);
-                  info.setText("Device info");
-                  info.setOnClickListener(v -> request(32));
-                  root.addView(info);
-                  Button battery = new Button(this);
-                  battery.setText("Battery");
-                  battery.setOnClickListener(v -> request(33));
-                  root.addView(battery);
-                  root.addView(scroll);
-                  setContentView(root);
+              Watch(Context context) {
+                  this.context = context;
               }
 
-              void say(String s) {
-                  runOnUiThread(() -> log.append(s + "\n"));
+              static void say(String s) {
+                  new Handler(Looper.getMainLooper()).post(() -> {
+                      LOG.append(s).append('\n');
+                      if (LOG.length() > 20000) LOG.delete(0, LOG.length() - 15000);
+                      if (onLog != null) onLog.run();
+                  });
               }
 
-              void start() {
-                  String[] perms = Build.VERSION.SDK_INT >= 31
-                          ? new String[]{Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT}
-                          : new String[]{Manifest.permission.ACCESS_FINE_LOCATION};
-                  for (String p : perms) {
-                      if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
-                          requestPermissions(perms, 1);
-                          say("Allow the permission, then tap Connect again.");
-                          return;
-                      }
-                  }
-                  BluetoothAdapter adapter = ((BluetoothManager) getSystemService(BLUETOOTH_SERVICE)).getAdapter();
+              void reset() {
+                  ready = false;
+                  writing = false;
+                  current = null;
+                  expected = 0;
+                  writes.clear();
+                  commands.clear();
+              }
+
+              void connect() {
+                  disconnect();
+                  BluetoothAdapter adapter = ((BluetoothManager) context.getSystemService(Context.BLUETOOTH_SERVICE)).getAdapter();
                   if (adapter == null || !adapter.isEnabled()) {
                       say("Turn Bluetooth on first.");
                       return;
                   }
-                  stopScan();
-                  handler.removeCallbacksAndMessages(null);
-                  if (gatt != null) { gatt.close(); gatt = null; }
                   scanner = adapter.getBluetoothLeScanner();
-                  ready = false;
-                  writing = false;
-                  outgoing = null;
-                  writes.clear();
                   say("Searching...");
                   scanner.startScan(scanCallback);
                   handler.postDelayed(() -> {
                       stopScan();
-                      say("Watch not found. Disconnect nRF Connect and NoiseFit, then retry.");
+                      say("Watch not found. Force stop NoiseFit and try again.");
                   }, 15000);
+              }
+
+              void disconnect() {
+                  stopScan();
+                  handler.removeCallbacksAndMessages(null);
+                  reset();
+                  if (gatt != null) {
+                      gatt.close();
+                      gatt = null;
+                  }
               }
 
               void stopScan() {
@@ -173,47 +189,57 @@ jobs:
                       stopScan();
                       handler.removeCallbacksAndMessages(null);
                       say("Found. Connecting...");
-                      gatt = result.getDevice().connectGatt(MainActivity.this, false, gattCallback,
-                              BluetoothDevice.TRANSPORT_LE);
+                      gatt = result.getDevice().connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE);
                   }
               };
 
-              final BluetoothGattCallback gattCallback = new BluetoothGattCallback() {
+              final BluetoothGattCallback callback = new BluetoothGattCallback() {
                   @Override
-                  public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
-                      say("Connection state " + newState + ", status " + status);
-                      if (newState == BluetoothProfile.STATE_CONNECTED) {
-                          if (!g.requestMtu(247)) g.discoverServices();
-                      }
+                  public void onConnectionStateChange(BluetoothGatt g, int status, int state) {
+                      handler.post(() -> {
+                          if (g != gatt) return;
+                          say("Connection state " + state + ", status " + status);
+                          if (state == BluetoothProfile.STATE_CONNECTED) {
+                              if (!g.requestMtu(247)) g.discoverServices();
+                          } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
+                              reset();
+                              say("Waiting for the watch to come back...");
+                              g.connect();
+                          }
+                      });
                   }
 
                   @Override
-                  public void onMtuChanged(BluetoothGatt g, int mtu, int status) {
-                      g.discoverServices();
+                  public void onMtuChanged(BluetoothGatt g, int size, int status) {
+                      handler.post(() -> {
+                          if (status == BluetoothGatt.GATT_SUCCESS) mtu = size;
+                          g.discoverServices();
+                      });
                   }
 
                   @Override
                   public void onServicesDiscovered(BluetoothGatt g, int status) {
-                      BluetoothGattService service = g.getService(SERVICE);
-                      if (service == null) {
-                          say("Service 16186f00 not found.");
-                          return;
-                      }
-                      pending.clear();
-                      pending.addAll(service.getCharacteristics());
-                      listenNext(g);
+                      handler.post(() -> {
+                          BluetoothGattService service = g.getService(SERVICE);
+                          if (service == null) {
+                              say("Watch service not found.");
+                              return;
+                          }
+                          toListen.clear();
+                          toListen.addAll(service.getCharacteristics());
+                          listenNext(g);
+                      });
                   }
 
                   @Override
                   public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor d, int status) {
-                      say("Listening " + shortId(d.getCharacteristic()) + ", status " + status);
-                      listenNext(g);
+                      handler.post(() -> listenNext(g));
                   }
 
                   @Override
                   public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
                       byte[] data = c.getValue().clone();
-                      String id = shortId(c);
+                      String id = c.getUuid().toString().substring(0, 8);
                       handler.post(() -> received(id, data));
                   }
 
@@ -226,14 +252,74 @@ jobs:
                   }
               };
 
-              static String hex(byte[] data) {
-                  StringBuilder out = new StringBuilder();
-                  for (byte b : data) out.append(String.format("%02X ", b & 0xFF));
-                  return out.toString();
+              void listenNext(BluetoothGatt g) {
+                  BluetoothGattCharacteristic c = toListen.poll();
+                  if (c == null) {
+                      ready = true;
+                      say("Ready.");
+                      return;
+                  }
+                  BluetoothGattDescriptor d = c.getDescriptor(CCCD);
+                  if (d == null) {
+                      listenNext(g);
+                      return;
+                  }
+                  g.setCharacteristicNotification(c, true);
+                  d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                  g.writeDescriptor(d);
               }
 
-              void send(String id, byte... data) {
-                  writes.add(new Object[]{id, data});
+              // ---- sending ----
+
+              int chunkSize() {
+                  return Math.max(1, mtu - 5);
+              }
+
+              void queue(byte[] body, String label, boolean secret) {
+                  if (!ready) {
+                      say("Not connected yet: " + label);
+                      return;
+                  }
+                  if (commands.size() >= 10) return;
+                  commands.add(new Command(body, label, secret));
+                  startNext();
+              }
+
+              void startNext() {
+                  if (current != null) return;
+                  current = commands.poll();
+                  if (current == null) return;
+                  Command started = current;
+                  int n = (current.body.length + chunkSize() - 1) / chunkSize();
+                  send("16186f02", new byte[]{0, 0, 0, 0, (byte) n, (byte) (n >> 8)}, false);
+                  handler.postDelayed(() -> {
+                      if (current == started) finish("No answer for " + started.label);
+                  }, 6000);
+              }
+
+              void finish(String message) {
+                  say(message);
+                  current = null;
+                  startNext();
+              }
+
+              void sendChunks() {
+                  byte[] body = current.body;
+                  int size = chunkSize();
+                  int index = 1;
+                  for (int start = 0; start < body.length; start += size) {
+                      int length = Math.min(size, body.length - start);
+                      byte[] chunk = new byte[length + 2];
+                      chunk[0] = (byte) index;
+                      chunk[1] = (byte) (index >> 8);
+                      System.arraycopy(body, start, chunk, 2, length);
+                      send("16186f02", chunk, current.secret);
+                      index++;
+                  }
+              }
+
+              void send(String id, byte[] data, boolean secret) {
+                  writes.add(new Object[]{id, data, secret});
                   writeNext();
               }
 
@@ -244,30 +330,115 @@ jobs:
                   if (service == null) return;
                   BluetoothGattCharacteristic c = service.getCharacteristic(
                           UUID.fromString(item[0] + "-0000-1000-8000-00807f9b34fb"));
+                  byte[] data = (byte[]) item[1];
                   c.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
-                  c.setValue((byte[]) item[1]);
+                  c.setValue(data);
                   writing = gatt.writeCharacteristic(c);
-                  say("Sent " + item[0] + ": " + hex((byte[]) item[1]) + (writing ? "" : "(failed)"));
+                  say("Sent " + item[0] + ": " + ((Boolean) item[2] ? "(private, " + data.length + " bytes)" : hex(data))
+                          + (writing ? "" : " (failed)"));
               }
 
-              void request(int id) {
-                  if (!ready) {
-                      say("Connect first and wait for Ready.");
-                      return;
+              // ---- receiving ----
+
+              void received(String id, byte[] d) {
+                  say(id + ": " + hex(d));
+                  boolean control = d.length >= 4 && d[0] == 0 && d[1] == 0;
+                  if (id.equals("16186f02") && control && d[2] == 1) {
+                      if (current == null) return;
+                      if (d[3] == 1) sendChunks();
+                      else if (d[3] == 0) finish("Accepted: " + current.label);
+                      else if (d[3] == 2) finish("Watch busy: " + current.label);
+                  } else if (id.equals("16186f01")) {
+                      if (control && d[2] == 0 && d.length >= 6) {
+                          expected = (d[4] & 0xFF) | ((d[5] & 0xFF) << 8);
+                          received = 0;
+                          reply.reset();
+                          send("16186f01", new byte[]{0, 0, 1, 1, 0, 0}, false);
+                      } else if (!control && expected > 0 && d.length >= 2) {
+                          reply.write(d, 2, d.length - 2);
+                          if (++received < expected) return;
+                          expected = 0;
+                          send("16186f01", new byte[]{0, 0, 1, 0, 0, 0}, false);
+                          say("Decoded: " + decode(reply.toByteArray()));
+                      }
                   }
-                  // chunk 1, then a SEWear message holding only the id (as a varint)
-                  java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-                  out.write(1);
-                  out.write(0);
-                  out.write(0x08);
-                  int v = id;
+              }
+
+              // ---- messages ----
+
+              static void putVarint(ByteArrayOutputStream out, long v) {
                   while (v > 127) {
-                      out.write((v & 0x7F) | 0x80);
+                      out.write((int) (v & 0x7F) | 0x80);
                       v >>>= 7;
                   }
-                  out.write(v);
-                  outgoing = out.toByteArray();
-                  send("16186f02", new byte[]{0, 0, 0, 0, 1, 0});
+                  out.write((int) v);
+              }
+
+              static byte[] number(int field, long value) {
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  putVarint(out, field << 3);
+                  putVarint(out, value);
+                  return out.toByteArray();
+              }
+
+              static byte[] bytes(int field, byte[]... parts) {
+                  byte[] body = join(parts);
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  putVarint(out, (field << 3) | 2);
+                  putVarint(out, body.length);
+                  out.write(body, 0, body.length);
+                  return out.toByteArray();
+              }
+
+              static byte[] text(int field, String value) {
+                  return bytes(field, value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+              }
+
+              static byte[] join(byte[]... parts) {
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  for (byte[] p : parts) out.write(p, 0, p.length);
+                  return out.toByteArray();
+              }
+
+              static String cut(CharSequence s, int max) {
+                  if (s == null) return "";
+                  String t = s.toString();
+                  return t.length() > max ? t.substring(0, max) : t;
+              }
+
+              void request(int id, String label) {
+                  queue(number(1, id), label, false);
+              }
+
+              void syncTime() {
+                  long now = System.currentTimeMillis();
+                  // Local time with a zero offset, because the watch's offset unit is not confirmed
+                  long local = (now + TimeZone.getDefault().getOffset(now)) / 1000;
+                  queue(join(number(1, 48), bytes(5, bytes(1, number(1, local), number(2, 0)))), "time sync", false);
+              }
+
+              void notifyWatch(String app, String pkg, CharSequence title, CharSequence message) {
+                  String name = cut(app, 30);
+                  queue(join(number(1, 179), bytes(13, bytes(2,
+                          text(1, name.toLowerCase(Locale.ROOT)),
+                          text(2, pkg),
+                          text(3, cut(title, 40)),
+                          text(4, cut(message, 120)),
+                          text(5, "msg")))), "notification", true);
+              }
+
+              void healthIndex() {
+                  queue(join(number(1, 112), bytes(9, number(29, 3))), "health index", false);
+              }
+
+              void live(boolean on) {
+                  queue(join(number(1, 164), bytes(12, number(3, on ? 0 : 1))), on ? "live stats on" : "live stats off", false);
+              }
+
+              static String hex(byte[] data) {
+                  StringBuilder out = new StringBuilder();
+                  for (byte b : data) out.append(String.format("%02X ", b & 0xFF));
+                  return out.toString();
               }
 
               // Turns protobuf bytes into "field=value" text; returns null if they don't parse
@@ -318,64 +489,196 @@ jobs:
                   }
                   return value;
               }
+          }
+          EOF
 
+          cat > app/src/main/java/com/ajay/watchlog/MainActivity.java <<'EOF'
+          package com.ajay.watchlog;
 
-              void received(String id, byte[] d) {
-                  say(id + ": " + hex(d));
-                  boolean control = d.length >= 4 && d[0] == 0 && d[1] == 0;
-                  if (id.equals("16186f02") && control && d[2] == 1) {
-                      if (d[3] == 1 && outgoing != null) {
-                          send("16186f02", outgoing);
-                      } else if (d[3] == 0) {
-                          say("Watch accepted the command.");
-                          outgoing = null;
-                      } else if (d[3] == 2) {
-                          say("Watch is busy. Tap again in a few seconds.");
-                      }
-                  } else if (id.equals("16186f01")) {
-                      if (control && d[2] == 0 && d.length >= 6) {
-                          expected = (d[4] & 0xFF) | ((d[5] & 0xFF) << 8);
-                          received = 0;
-                          reply.reset();
-                          send("16186f01", new byte[]{0, 0, 1, 1, 0, 0});
-                      } else if (!control && expected > 0 && d.length >= 2) {
-                          reply.write(d, 2, d.length - 2);
-                          if (++received < expected) return;
-                          expected = 0;
-                          send("16186f01", new byte[]{0, 0, 1, 0, 0, 0});
-                          say("Decoded: " + decode(reply.toByteArray()));
-                      }
-                  }
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.widget.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              LinearLayout buttons;
+              TextView log;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  buttons = new LinearLayout(this);
+                  buttons.setOrientation(LinearLayout.VERTICAL);
+                  Watch watch = Watch.get(this);
+
+                  add("Connect to watch", this::connect);
+                  add("Disconnect", () -> {
+                      stopService(new Intent(this, WatchService.class));
+                      watch.disconnect();
+                      Watch.say("Disconnected.");
+                  });
+                  add("Find watch", () -> watch.request(161, "find watch"));
+                  add("Device info", () -> watch.request(32, "device info"));
+                  add("Battery", () -> watch.request(33, "battery"));
+                  add("Sync time", watch::syncTime);
+                  add("Send test notification", () -> watch.notifyWatch("WhatsApp", "com.whatsapp", "Test", "Hello from Watch Log"));
+                  add("Choose apps to forward", this::chooseApps);
+                  add("Allow notification access", () -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
+                  add("Live stats ON", () -> watch.live(true));
+                  add("Live stats OFF", () -> watch.live(false));
+                  add("Health index", watch::healthIndex);
+                  add("Copy log", () -> ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+                          .setPrimaryClip(ClipData.newPlainText("log", Watch.LOG.toString())));
+
+                  log = new TextView(this);
+                  log.setTextIsSelectable(true);
+                  buttons.addView(log);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(buttons);
+                  root.addView(scroll);
+                  root.setFitsSystemWindows(true);
+                  setContentView(root);
               }
 
-
-              void listenNext(BluetoothGatt g) {
-                  BluetoothGattCharacteristic c = pending.poll();
-                  if (c == null) {
-                      ready = true;
-                      say("Ready. Waiting for data...");
-                      return;
-                  }
-                  BluetoothGattDescriptor d = c.getDescriptor(CCCD);
-                  if (d == null) {
-                      listenNext(g);
-                      return;
-                  }
-                  g.setCharacteristicNotification(c, true);
-                  d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
-                  g.writeDescriptor(d);
-              }
-
-              static String shortId(BluetoothGattCharacteristic c) {
-                  return c.getUuid().toString().substring(0, 8);
+              void add(String label, Runnable action) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setOnClickListener(v -> action.run());
+                  buttons.addView(b);
               }
 
               @Override
-              protected void onDestroy() {
-                  stopScan();
-                  handler.removeCallbacksAndMessages(null);
-                  if (gatt != null) gatt.close();
-                  super.onDestroy();
+              protected void onResume() {
+                  super.onResume();
+                  Watch.onLog = () -> log.setText(Watch.LOG);
+                  log.setText(Watch.LOG);
+              }
+
+              @Override
+              protected void onPause() {
+                  Watch.onLog = null;
+                  super.onPause();
+              }
+
+              void connect() {
+                  List<String> need = new ArrayList<>();
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      need.add(Manifest.permission.BLUETOOTH_SCAN);
+                      need.add(Manifest.permission.BLUETOOTH_CONNECT);
+                  } else {
+                      need.add(Manifest.permission.ACCESS_FINE_LOCATION);
+                  }
+                  for (String p : need) {
+                      if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
+                          if (Build.VERSION.SDK_INT >= 33) need.add(Manifest.permission.POST_NOTIFICATIONS);
+                          requestPermissions(need.toArray(new String[0]), 1);
+                          Watch.say("Allow the permissions, then tap Connect again.");
+                          return;
+                      }
+                  }
+                  startForegroundService(new Intent(this, WatchService.class));
+                  Watch.get(this).connect();
+              }
+
+              void chooseApps() {
+                  PackageManager pm = getPackageManager();
+                  Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  TreeMap<String, String> apps = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+                  for (ResolveInfo r : pm.queryIntentActivities(launcher, 0)) {
+                      String pkg = r.activityInfo.packageName;
+                      if (!pkg.equals(getPackageName())) apps.put(r.loadLabel(pm) + " (" + pkg + ")", pkg);
+                  }
+                  SharedPreferences prefs = getSharedPreferences("watch", MODE_PRIVATE);
+                  Set<String> chosen = new HashSet<>(prefs.getStringSet("apps", new HashSet<>()));
+                  String[] names = apps.keySet().toArray(new String[0]);
+                  boolean[] ticked = new boolean[names.length];
+                  for (int i = 0; i < names.length; i++) ticked[i] = chosen.contains(apps.get(names[i]));
+                  new AlertDialog.Builder(this)
+                          .setTitle("Forward these apps")
+                          .setMultiChoiceItems(names, ticked, (dialog, i, on) -> {
+                              if (on) chosen.add(apps.get(names[i]));
+                              else chosen.remove(apps.get(names[i]));
+                          })
+                          .setPositiveButton("Save", (dialog, i) -> prefs.edit().putStringSet("apps", chosen).apply())
+                          .setNegativeButton("Cancel", null)
+                          .show();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/ajay/watchlog/WatchService.java <<'EOF'
+          package com.ajay.watchlog;
+
+          import android.app.*;
+          import android.content.Intent;
+          import android.os.IBinder;
+
+          // Keeps the app alive so the connection stays up in the background
+          public class WatchService extends Service {
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  NotificationManager manager = getSystemService(NotificationManager.class);
+                  manager.createNotificationChannel(new NotificationChannel("watch", "Watch connection",
+                          NotificationManager.IMPORTANCE_LOW));
+                  Notification n = new Notification.Builder(this, "watch")
+                          .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                          .setContentTitle("Watch Log is running")
+                          .setContentIntent(PendingIntent.getActivity(this, 0,
+                                  new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE))
+                          .build();
+                  startForeground(1, n);
+                  return START_NOT_STICKY;
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/ajay/watchlog/Listener.java <<'EOF'
+          package com.ajay.watchlog;
+
+          import android.app.Notification;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+          import android.service.notification.NotificationListenerService;
+          import android.service.notification.StatusBarNotification;
+          import java.util.*;
+
+          public class Listener extends NotificationListenerService {
+              String last = "";
+
+              @Override
+              public void onNotificationPosted(StatusBarNotification sbn) {
+                  String pkg = sbn.getPackageName();
+                  Set<String> apps = getSharedPreferences("watch", MODE_PRIVATE).getStringSet("apps", new HashSet<>());
+                  Notification n = sbn.getNotification();
+                  if (!apps.contains(pkg) || sbn.isOngoing() || (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
+                  Bundle extras = n.extras;
+                  CharSequence title = extras.getCharSequence(Notification.EXTRA_TITLE);
+                  CharSequence text = extras.getCharSequence(Notification.EXTRA_TEXT);
+                  if (title == null && text == null) return;
+                  String key = pkg + "|" + title + "|" + text;
+                  if (key.equals(last)) return;
+                  last = key;
+                  String name = pkg;
+                  try {
+                      PackageManager pm = getPackageManager();
+                      name = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
+                  } catch (PackageManager.NameNotFoundException ignored) {
+                  }
+                  String app = name;
+                  Watch watch = Watch.get(this);
+                  watch.handler.post(() -> watch.notifyWatch(app, pkg, title, text));
               }
           }
           EOF
