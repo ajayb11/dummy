@@ -40,8 +40,8 @@ jobs:
                   applicationId 'com.ajay.watchlog'
                   minSdk 26
                   targetSdk 34
-                  versionCode 5
-                  versionName '0.5'
+                  versionCode 6
+                  versionName '1.0'
               }
           }
           EOF
@@ -56,19 +56,28 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
               <queries>
                   <intent>
                       <action android:name="android.intent.action.MAIN"/>
                       <category android:name="android.intent.category.LAUNCHER"/>
                   </intent>
               </queries>
-              <application android:label="Watch Log" android:theme="@android:style/Theme.DeviceDefault">
+              <application android:label="PulseMate" android:icon="@drawable/ic_launcher" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
                   </activity>
+                  <receiver android:name=".Reminders" android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                      </intent-filter>
+                  </receiver>
                   <service android:name=".WatchService" android:exported="false" android:foregroundServiceType="connectedDevice"/>
               </application>
           </manifest>
@@ -92,6 +101,7 @@ jobs:
 
               static final StringBuilder LOG = new StringBuilder();
               static Runnable onLog;
+          static String battery = "--", firmware = "--";
               private static Watch instance;
 
               static synchronized Watch get(Context context) {
@@ -251,6 +261,9 @@ jobs:
                   if (c == null) {
                       ready = true;
                       say("Ready.");
+                  syncTime();
+                  request(32, "device info");
+                  request(33, "battery");
                       return;
                   }
                   BluetoothGattDescriptor d = c.getDescriptor(CCCD);
@@ -353,7 +366,12 @@ jobs:
                           if (++received < expected) return;
                           expected = 0;
                           send("16186f01", new byte[]{0, 0, 1, 0, 0, 0}, false);
-                          say("Decoded: " + decode(reply.toByteArray()));
+                          String decoded = String.valueOf(decode(reply.toByteArray()));
+                      java.util.regex.Matcher m = java.util.regex.Pattern.compile("^1=33 4=\\{2=\\{1=(\\d+)").matcher(decoded);
+                      if (m.find()) battery = m.group(1) + "%";
+                      m = java.util.regex.Pattern.compile("^1=32 4=\\{1=\\{1=\"([^\"]+)\"").matcher(decoded);
+                      if (m.find()) firmware = m.group(1);
+                      say("Decoded: " + decoded);
                       }
                   }
               }
@@ -490,73 +508,339 @@ jobs:
           package com.ajay.watchlog;
 
           import android.Manifest;
-          import android.app.Activity;
-          import android.app.AlertDialog;
+          import android.app.*;
           import android.content.*;
-          import android.content.pm.*;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
           import android.os.*;
-          import android.provider.Settings;
+          import android.text.InputType;
+          import android.view.*;
           import android.widget.*;
+          import org.json.*;
           import java.util.*;
 
           public class MainActivity extends Activity {
-              LinearLayout buttons;
-              TextView log;
+              static final int BG = Color.rgb(14, 17, 22), CARD = Color.rgb(27, 32, 41), ACCENT = Color.rgb(34, 197, 174);
+              static long watchStart, watchElapsed;
+              static boolean running;
+
+              final Handler handler = new Handler(Looper.getMainLooper());
+              LinearLayout page;
+              TextView status, clock, countdown, log;
+              Watch watch;
+              String tab = "Home";
+
+              final Runnable tick = new Runnable() {
+                  @Override
+                  public void run() {
+                      refresh();
+                      handler.postDelayed(this, 200);
+                  }
+              };
 
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
+                  watch = Watch.get(this);
                   LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
-                  buttons = new LinearLayout(this);
-                  buttons.setOrientation(LinearLayout.VERTICAL);
-                  Watch watch = Watch.get(this);
-
-                  add("Connect to watch", this::connect);
-                  add("Disconnect", () -> {
-                      stopService(new Intent(this, WatchService.class));
-                      watch.disconnect();
-                      Watch.say("Disconnected.");
-                  });
-                  add("Find watch", () -> watch.request(161, "find watch"));
-                  add("Device info", () -> watch.request(32, "device info"));
-                  add("Battery", () -> watch.request(33, "battery"));
-                  add("Sync time", watch::syncTime);
-                  add("Send test notification", () -> watch.notifyWatch("WhatsApp", "com.whatsapp", "Test", "Hello from Watch Log"));
-                  add("Live stats ON", () -> watch.live(true));
-                  add("Live stats OFF", () -> watch.live(false));
-                  add("Health index", watch::healthIndex);
-                  add("Copy log", () -> ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
-                          .setPrimaryClip(ClipData.newPlainText("log", Watch.LOG.toString())));
-
-                  log = new TextView(this);
-                  log.setTextIsSelectable(true);
-                  buttons.addView(log);
-                  ScrollView scroll = new ScrollView(this);
-                  scroll.addView(buttons);
-                  root.addView(scroll);
+                  root.setBackgroundColor(BG);
                   root.setFitsSystemWindows(true);
+                  ScrollView scroll = new ScrollView(this);
+                  page = new LinearLayout(this);
+                  page.setOrientation(LinearLayout.VERTICAL);
+                  page.setPadding(dp(16), dp(16), dp(16), dp(16));
+                  scroll.addView(page);
+                  root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+                  LinearLayout bar = new LinearLayout(this);
+                  for (String name : new String[]{"Home", "Reminders", "Timer", "More"}) {
+                      Button b = new Button(this);
+                      b.setText(name);
+                      b.setAllCaps(false);
+                      b.setTextSize(12);
+                      b.setOnClickListener(v -> show(name));
+                      bar.addView(b, new LinearLayout.LayoutParams(0, -2, 1));
+                  }
+                  root.addView(bar);
                   setContentView(root);
-              }
-
-              void add(String label, Runnable action) {
-                  Button b = new Button(this);
-                  b.setText(label);
-                  b.setOnClickListener(v -> action.run());
-                  buttons.addView(b);
+                  show("Home");
               }
 
               @Override
               protected void onResume() {
                   super.onResume();
-                  Watch.onLog = () -> log.setText(Watch.LOG);
-                  log.setText(Watch.LOG);
+                  handler.post(tick);
               }
 
               @Override
               protected void onPause() {
-                  Watch.onLog = null;
+                  handler.removeCallbacks(tick);
                   super.onPause();
+              }
+
+              int dp(int v) {
+                  return (int) (v * getResources().getDisplayMetrics().density);
+              }
+
+              TextView label(String text, int size, int color) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setTextSize(size);
+                  t.setTextColor(color);
+                  t.setPadding(0, dp(4), 0, dp(4));
+                  page.addView(t);
+                  return t;
+              }
+
+              Button button(String text, Runnable action) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setAllCaps(false);
+                  b.setTextSize(16);
+                  b.setTextColor(Color.WHITE);
+                  GradientDrawable shape = new GradientDrawable();
+                  shape.setColor(CARD);
+                  shape.setStroke(dp(1), ACCENT);
+                  shape.setCornerRadius(dp(14));
+                  b.setBackground(shape);
+                  b.setPadding(dp(12), dp(12), dp(12), dp(12));
+                  b.setOnClickListener(v -> action.run());
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+                  p.topMargin = dp(10);
+                  page.addView(b, p);
+                  return b;
+              }
+
+              void show(String name) {
+                  tab = name;
+                  status = clock = countdown = log = null;
+                  page.removeAllViews();
+                  label(name.equals("Home") ? "PulseMate" : name, 28, ACCENT);
+                  if (name.equals("Home")) home();
+                  else if (name.equals("Reminders")) reminders();
+                  else if (name.equals("Timer")) timers();
+                  else more();
+                  refresh();
+              }
+
+              void home() {
+                  status = label("", 20, Color.WHITE);
+                  button("Connect watch", this::connect);
+                  button("Refresh battery", () -> watch.request(33, "battery"));
+                  button("Find watch", () -> watch.request(161, "find watch"));
+                  button("Sync time", watch::syncTime);
+                  button("Test watch notification", () -> watch.notifyWatch("WhatsApp", "com.whatsapp", "PulseMate", "Test message"));
+                  button("Disconnect", () -> {
+                      stopService(new Intent(this, WatchService.class));
+                      watch.disconnect();
+                  });
+              }
+
+              void reminders() {
+                  button("+ New reminder", () -> edit(null));
+                  try {
+                      JSONArray list = Reminders.load(this);
+                      for (int i = 0; i < list.length(); i++) {
+                          JSONObject r = list.getJSONObject(i);
+                          button(Reminders.describe(r), () -> options(r));
+                      }
+                  } catch (JSONException e) {
+                      label("Could not read reminders.", 16, Color.WHITE);
+                  }
+              }
+
+              void options(JSONObject r) {
+                  String toggle = r.optBoolean("on") ? "Turn off" : "Turn on";
+                  new AlertDialog.Builder(this)
+                          .setTitle(r.optString("title"))
+                          .setItems(new String[]{"Edit", toggle, "Delete"}, (d, which) -> {
+                              if (which == 0) {
+                                  edit(r);
+                                  return;
+                              }
+                              try {
+                                  if (which == 1) {
+                                      r.put("on", !r.optBoolean("on"));
+                                      Reminders.save(this, r);
+                                  } else {
+                                      Reminders.delete(this, r.optInt("id"));
+                                  }
+                              } catch (JSONException ignored) {
+                              }
+                              show("Reminders");
+                          })
+                          .show();
+              }
+
+              EditText field(LinearLayout form, String hint, String value, int type) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  e.setText(value);
+                  e.setInputType(type);
+                  form.addView(e);
+                  return e;
+              }
+
+              Button timeButton(LinearLayout form, String prefix, int[] time) {
+                  Button b = new Button(this);
+                  b.setText(prefix + Reminders.hhmm(time[0]));
+                  b.setOnClickListener(v -> new TimePickerDialog(this, (picker, h, m) -> {
+                      time[0] = h * 60 + m;
+                      b.setText(prefix + Reminders.hhmm(time[0]));
+                  }, time[0] / 60, time[0] % 60, true).show());
+                  form.addView(b);
+                  return b;
+              }
+
+              void edit(JSONObject old) {
+                  JSONObject r = old == null ? new JSONObject() : old;
+                  LinearLayout form = new LinearLayout(this);
+                  form.setOrientation(LinearLayout.VERTICAL);
+                  form.setPadding(dp(20), 0, dp(20), 0);
+                  EditText title = field(form, "Title (e.g. Drink water)", r.optString("title"), InputType.TYPE_CLASS_TEXT);
+                  EditText message = field(form, "Message", r.optString("message"), InputType.TYPE_CLASS_TEXT);
+                  int[] start = {r.optInt("start", 9 * 60)};
+                  int[] end = {r.optInt("end", 21 * 60)};
+                  timeButton(form, "Time: ", start);
+                  EditText every = field(form, "Repeat every ? minutes (0 = no)", String.valueOf(r.optInt("every")),
+                          InputType.TYPE_CLASS_NUMBER);
+                  timeButton(form, "Repeat until: ", end);
+                  String[] names = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+                  int mask = r.optInt("days");
+                  CheckBox[] days = new CheckBox[7];
+                  for (int i = 0; i < 7; i++) {
+                      days[i] = new CheckBox(this);
+                      days[i].setText(names[i]);
+                      days[i].setChecked((mask & (1 << i)) != 0);
+                      form.addView(days[i]);
+                  }
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(form);
+                  new AlertDialog.Builder(this)
+                          .setTitle("Reminder (no days ticked = once)")
+                          .setView(scroll)
+                          .setPositiveButton("Save", (d, w) -> {
+                              int chosen = 0;
+                              for (int i = 0; i < 7; i++) if (days[i].isChecked()) chosen |= 1 << i;
+                              int minutes = 0;
+                              try {
+                                  minutes = Integer.parseInt(every.getText().toString().trim());
+                              } catch (NumberFormatException ignored) {
+                              }
+                              try {
+                                  if (!r.has("id")) r.put("id", (int) (System.currentTimeMillis() / 1000));
+                                  String name = title.getText().toString().trim();
+                                  r.put("title", name.isEmpty() ? "Reminder" : name);
+                                  r.put("message", message.getText().toString());
+                                  r.put("start", start[0]).put("end", end[0]).put("every", minutes);
+                                  r.put("days", chosen).put("on", true);
+                                  Reminders.save(this, r);
+                              } catch (JSONException ignored) {
+                              }
+                              askNotifications();
+                              show("Reminders");
+                          })
+                          .setNegativeButton("Cancel", null)
+                          .show();
+              }
+
+              void askNotifications() {
+                  if (Build.VERSION.SDK_INT >= 33
+                          && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
+                  }
+              }
+
+              void timers() {
+                  label("Stopwatch", 20, Color.WHITE);
+                  clock = label("", 44, Color.WHITE);
+                  button("Start / Pause", () -> {
+                      if (running) watchElapsed += SystemClock.elapsedRealtime() - watchStart;
+                      else watchStart = SystemClock.elapsedRealtime();
+                      running = !running;
+                  });
+                  button("Reset", () -> {
+                      running = false;
+                      watchElapsed = 0;
+                  });
+                  label("Timer", 20, Color.WHITE);
+                  countdown = label("", 44, Color.WHITE);
+                  EditText minutes = field(page, "Minutes", "5", InputType.TYPE_CLASS_NUMBER);
+                  minutes.setTextColor(Color.WHITE);
+                  button("Start timer", () -> {
+                      try {
+                          long end = System.currentTimeMillis() + Long.parseLong(minutes.getText().toString().trim()) * 60000;
+                          askNotifications();
+                          Reminders.timer(this, end);
+                      } catch (NumberFormatException e) {
+                          Toast.makeText(this, "Enter minutes", Toast.LENGTH_SHORT).show();
+                      }
+                  });
+                  button("Cancel timer", () -> Reminders.timer(this, 0));
+              }
+
+              void more() {
+                  button("Voice assistant", () -> {
+                      try {
+                          startActivity(new Intent(Intent.ACTION_VOICE_COMMAND));
+                      } catch (ActivityNotFoundException e) {
+                          Toast.makeText(this, "No voice assistant found", Toast.LENGTH_SHORT).show();
+                      }
+                  });
+                  button("+ Add quick call", this::addContact);
+                  SharedPreferences prefs = getSharedPreferences("contacts", MODE_PRIVATE);
+                  for (Map.Entry<String, ?> c : prefs.getAll().entrySet()) {
+                      String name = c.getKey(), number = String.valueOf(c.getValue());
+                      Button b = button("Call " + name, () -> startActivity(
+                              new Intent(Intent.ACTION_DIAL, android.net.Uri.fromParts("tel", number, null))));
+                      b.setOnLongClickListener(v -> {
+                          prefs.edit().remove(name).apply();
+                          show("More");
+                          return true;
+                      });
+                  }
+                  label("Long press a contact to remove it.", 12, Color.GRAY);
+                  label("Health (experimental)", 20, Color.WHITE);
+                  button("Live stats ON", () -> watch.live(true));
+                  button("Live stats OFF", () -> watch.live(false));
+                  button("Health index", watch::healthIndex);
+                  button("Copy log", () -> ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+                          .setPrimaryClip(ClipData.newPlainText("log", Watch.LOG.toString())));
+                  log = label("", 11, Color.LTGRAY);
+              }
+
+              void addContact() {
+                  LinearLayout form = new LinearLayout(this);
+                  form.setOrientation(LinearLayout.VERTICAL);
+                  EditText name = field(form, "Name", "", InputType.TYPE_CLASS_TEXT);
+                  EditText number = field(form, "Phone number", "", InputType.TYPE_CLASS_PHONE);
+                  new AlertDialog.Builder(this)
+                          .setTitle("Quick call")
+                          .setView(form)
+                          .setPositiveButton("Save", (d, w) -> {
+                              getSharedPreferences("contacts", MODE_PRIVATE).edit()
+                                      .putString(name.getText().toString(), number.getText().toString()).apply();
+                              show("More");
+                          })
+                          .show();
+              }
+
+              void refresh() {
+                  if (status != null) {
+                      status.setText((watch.ready ? "● Connected" : "○ Not connected")
+                              + "\nBattery: " + Watch.battery + "\nFirmware: " + Watch.firmware);
+                  }
+                  if (clock != null) {
+                      long ms = watchElapsed + (running ? SystemClock.elapsedRealtime() - watchStart : 0);
+                      clock.setText(String.format(Locale.US, "%02d:%02d.%d", ms / 60000, ms / 1000 % 60, ms / 100 % 10));
+                  }
+                  if (countdown != null) {
+                      long left = getSharedPreferences("timer", MODE_PRIVATE).getLong("end", 0) - System.currentTimeMillis();
+                      long sec = Math.max(0, (left + 999) / 1000);
+                      countdown.setText(String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60));
+                  }
+                  if (log != null && log.length() != Watch.LOG.length()) log.setText(Watch.LOG);
               }
 
               void connect() {
@@ -571,15 +855,177 @@ jobs:
                       if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
                           if (Build.VERSION.SDK_INT >= 33) need.add(Manifest.permission.POST_NOTIFICATIONS);
                           requestPermissions(need.toArray(new String[0]), 1);
-                          Watch.say("Allow the permissions, then tap Connect again.");
+                          Toast.makeText(this, "Allow, then tap Connect again", Toast.LENGTH_LONG).show();
                           return;
                       }
                   }
                   startForegroundService(new Intent(this, WatchService.class));
-                  Watch.get(this).connect();
+                  watch.connect();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/ajay/watchlog/Reminders.java <<'EOF'
+          package com.ajay.watchlog;
+
+          import android.app.*;
+          import android.content.*;
+          import org.json.*;
+          import java.util.*;
+
+          // Stores reminders, schedules them, and runs when one is due
+          public class Reminders extends BroadcastReceiver {
+              static JSONArray load(Context c) throws JSONException {
+                  return new JSONArray(c.getSharedPreferences("reminders", Context.MODE_PRIVATE).getString("list", "[]"));
               }
 
+              static void store(Context c, JSONArray list) {
+                  c.getSharedPreferences("reminders", Context.MODE_PRIVATE).edit().putString("list", list.toString()).apply();
+              }
+
+              static void save(Context c, JSONObject r) throws JSONException {
+                  JSONArray list = load(c);
+                  int at = list.length();
+                  for (int i = 0; i < list.length(); i++) {
+                      if (list.getJSONObject(i).getInt("id") == r.getInt("id")) at = i;
+                  }
+                  list.put(at, r);
+                  store(c, list);
+                  schedule(c, r);
+              }
+
+              static void delete(Context c, int id) throws JSONException {
+                  JSONArray list = load(c), kept = new JSONArray();
+                  for (int i = 0; i < list.length(); i++) {
+                      if (list.getJSONObject(i).getInt("id") != id) kept.put(list.getJSONObject(i));
+                  }
+                  store(c, kept);
+                  ((AlarmManager) c.getSystemService(Context.ALARM_SERVICE)).cancel(pending(c, id));
+              }
+
+              static String hhmm(int minutes) {
+                  return String.format(Locale.US, "%02d:%02d", minutes / 60, minutes % 60);
+              }
+
+              static String describe(JSONObject r) {
+                  String[] names = {"Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"};
+                  StringBuilder days = new StringBuilder();
+                  for (int i = 0; i < 7; i++) {
+                      if ((r.optInt("days") & (1 << i)) != 0) days.append(names[i]).append(' ');
+                  }
+                  String text = r.optString("title") + "\n" + hhmm(r.optInt("start"));
+                  if (r.optInt("every") > 0) text += " to " + hhmm(r.optInt("end")) + ", every " + r.optInt("every") + " min";
+                  text += " · " + (days.length() == 0 ? "once" : days.toString().trim());
+                  return r.optBoolean("on") ? text : text + " (off)";
+              }
+
+              static long next(JSONObject r) {
+                  long now = System.currentTimeMillis();
+                  int mask = r.optInt("days"), every = r.optInt("every");
+                  for (int d = 0; d <= 7; d++) {
+                      Calendar day = Calendar.getInstance();
+                      day.add(Calendar.DATE, d);
+                      if (mask != 0 && (mask & (1 << (day.get(Calendar.DAY_OF_WEEK) - 1))) == 0) continue;
+                      int minute = r.optInt("start");
+                      while (true) {
+                          day.set(Calendar.HOUR_OF_DAY, minute / 60);
+                          day.set(Calendar.MINUTE, minute % 60);
+                          day.set(Calendar.SECOND, 0);
+                          day.set(Calendar.MILLISECOND, 0);
+                          if (day.getTimeInMillis() > now) return day.getTimeInMillis();
+                          if (every <= 0) break;
+                          minute += every;
+                          if (minute > r.optInt("end") || minute >= 24 * 60) break;
+                      }
+                  }
+                  return 0;
+              }
+
+              static PendingIntent pending(Context c, int id) {
+                  Intent i = new Intent(c, Reminders.class).setAction("fire").putExtra("id", id);
+                  return PendingIntent.getBroadcast(c, id, i,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              }
+
+              static void alarm(Context c, long when, PendingIntent what) {
+                  PendingIntent open = PendingIntent.getActivity(c, 0, new Intent(c, MainActivity.class),
+                          PendingIntent.FLAG_IMMUTABLE);
+                  ((AlarmManager) c.getSystemService(Context.ALARM_SERVICE))
+                          .setAlarmClock(new AlarmManager.AlarmClockInfo(when, open), what);
+              }
+
+              static void schedule(Context c, JSONObject r) {
+                  int id = r.optInt("id");
+                  ((AlarmManager) c.getSystemService(Context.ALARM_SERVICE)).cancel(pending(c, id));
+                  long when = next(r);
+                  if (r.optBoolean("on") && when > 0) alarm(c, when, pending(c, id));
+              }
+
+              // end = 0 cancels the timer
+              static void timer(Context c, long end) {
+                  c.getSharedPreferences("timer", Context.MODE_PRIVATE).edit().putLong("end", end).apply();
+                  if (end > 0) alarm(c, end, pending(c, 1));
+                  else ((AlarmManager) c.getSystemService(Context.ALARM_SERVICE)).cancel(pending(c, 1));
+              }
+
+              static void alert(Context c, int id, String title, String message) {
+                  NotificationManager manager = c.getSystemService(NotificationManager.class);
+                  manager.createNotificationChannel(new NotificationChannel("reminders", "Reminders",
+                          NotificationManager.IMPORTANCE_HIGH));
+                  manager.notify(id, new Notification.Builder(c, "reminders")
+                          .setSmallIcon(android.R.drawable.ic_popup_reminder)
+                          .setContentTitle(title)
+                          .setContentText(message)
+                          .setAutoCancel(true)
+                          .build());
+                  Watch watch = Watch.get(c);
+                  if (watch.ready) watch.notifyWatch("WhatsApp", "com.whatsapp", title, message.isEmpty() ? title : message);
+              }
+
+              @Override
+              public void onReceive(Context c, Intent intent) {
+                  try {
+                      JSONArray list = load(c);
+                      if (!"fire".equals(intent.getAction())) {
+                          for (int i = 0; i < list.length(); i++) schedule(c, list.getJSONObject(i));
+                          return;
+                      }
+                      int id = intent.getIntExtra("id", 0);
+                      if (id == 1) {
+                          alert(c, 2, "Timer finished", "Time is up");
+                          return;
+                      }
+                      for (int i = 0; i < list.length(); i++) {
+                          JSONObject r = list.getJSONObject(i);
+                          if (r.getInt("id") != id) continue;
+                          alert(c, id, r.optString("title"), r.optString("message"));
+                          if (r.optInt("days") == 0) {
+                              Calendar today = Calendar.getInstance(), later = Calendar.getInstance();
+                              later.setTimeInMillis(next(r));
+                              if (r.optInt("every") <= 0 || later.get(Calendar.DAY_OF_YEAR) != today.get(Calendar.DAY_OF_YEAR)) {
+                                  r.put("on", false);
+                              }
+                          }
+                          save(c, r);
+                          return;
+                      }
+                  } catch (JSONException ignored) {
+                  }
+              }
           }
+          EOF
+
+          mkdir -p app/src/main/res/drawable
+
+          cat > app/src/main/res/drawable/ic_launcher.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#0E1116" android:pathData="M0,0h108v108h-108z"/>
+              <path android:strokeColor="#22C5AE" android:strokeWidth="5" android:pathData="M54,26a28,28 0,1 1,-0.1 0z"/>
+              <path android:strokeColor="#22C5AE" android:strokeWidth="5" android:pathData="M43,27l3,-13h16l3,13M43,81l3,13h16l3,-13"/>
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="4" android:strokeLineCap="round" android:strokeLineJoin="round"
+                  android:pathData="M33,55h11l5,-12l8,24l6,-12h12"/>
+          </vector>
           EOF
 
           cat > app/src/main/java/com/ajay/watchlog/WatchService.java <<'EOF'
@@ -598,7 +1044,7 @@ jobs:
                           NotificationManager.IMPORTANCE_LOW));
                   Notification n = new Notification.Builder(this, "watch")
                           .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-                          .setContentTitle("Watch Log is running")
+                          .setContentTitle("PulseMate is running")
                           .setContentIntent(PendingIntent.getActivity(this, 0,
                                   new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE))
                           .build();
@@ -617,5 +1063,5 @@ jobs:
         run: gradle :app:assembleDebug
       - uses: actions/upload-artifact@v4
         with:
-          name: watch-log-apk
+          name: pulsemate-apk
           path: app/build/outputs/apk/debug/app-debug.apk
