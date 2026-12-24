@@ -35,8 +35,8 @@ jobs:
                   applicationId 'com.ajay.watchlog'
                   minSdk 26
                   targetSdk 34
-                  versionCode 2
-                  versionName '0.2'
+                  versionCode 3
+                  versionName '0.3'
               }
           }
           EOF
@@ -86,6 +86,7 @@ jobs:
               boolean writing, ready;
               byte[] outgoing;
               int expected, received;
+              final java.io.ByteArrayOutputStream reply = new java.io.ByteArrayOutputStream();
 
               @Override
               protected void onCreate(Bundle state) {
@@ -108,8 +109,16 @@ jobs:
                   root.addView(copy);
                   Button find = new Button(this);
                   find.setText("Find watch");
-                  find.setOnClickListener(v -> findWatch());
+                  find.setOnClickListener(v -> request(161));
                   root.addView(find);
+                  Button info = new Button(this);
+                  info.setText("Device info");
+                  info.setOnClickListener(v -> request(32));
+                  root.addView(info);
+                  Button battery = new Button(this);
+                  battery.setText("Battery");
+                  battery.setOnClickListener(v -> request(33));
+                  root.addView(battery);
                   root.addView(scroll);
                   setContentView(root);
               }
@@ -241,15 +250,75 @@ jobs:
                   say("Sent " + item[0] + ": " + hex((byte[]) item[1]) + (writing ? "" : "(failed)"));
               }
 
-              void findWatch() {
+              void request(int id) {
                   if (!ready) {
                       say("Connect first and wait for Ready.");
                       return;
                   }
-                  // SEWear message with id 161 (find watch), sent as chunk 1
-                  outgoing = new byte[]{0x01, 0x00, 0x08, (byte) 0xA1, 0x01};
+                  // chunk 1, then a SEWear message holding only the id (as a varint)
+                  java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                  out.write(1);
+                  out.write(0);
+                  out.write(0x08);
+                  int v = id;
+                  while (v > 127) {
+                      out.write((v & 0x7F) | 0x80);
+                      v >>>= 7;
+                  }
+                  out.write(v);
+                  outgoing = out.toByteArray();
                   send("16186f02", new byte[]{0, 0, 0, 0, 1, 0});
               }
+
+              // Turns protobuf bytes into "field=value" text; returns null if they don't parse
+              static String decode(byte[] d) {
+                  StringBuilder out = new StringBuilder();
+                  int[] pos = {0};
+                  try {
+                      while (pos[0] < d.length) {
+                          long key = varint(d, pos);
+                          long field = key >>> 3;
+                          int type = (int) (key & 7);
+                          if (field == 0) return null;
+                          out.append(field).append('=');
+                          if (type == 0) {
+                              out.append(varint(d, pos));
+                          } else if (type == 2) {
+                              int length = (int) varint(d, pos);
+                              if (length < 0 || length > d.length - pos[0]) return null;
+                              byte[] part = Arrays.copyOfRange(d, pos[0], pos[0] + length);
+                              pos[0] += length;
+                              String text = new String(part, "UTF-8");
+                              String inner = decode(part);
+                              if (text.matches("[ -~]+")) out.append('"').append(text).append('"');
+                              else if (inner != null) out.append('{').append(inner).append('}');
+                              else out.append('[').append(hex(part)).append(']');
+                          } else if (type == 5 || type == 1) {
+                              int length = type == 5 ? 4 : 8;
+                              if (length > d.length - pos[0]) return null;
+                              out.append('[').append(hex(Arrays.copyOfRange(d, pos[0], pos[0] + length))).append(']');
+                              pos[0] += length;
+                          } else {
+                              return null;
+                          }
+                          out.append(' ');
+                      }
+                  } catch (Exception e) {
+                      return null;
+                  }
+                  return out.toString().trim();
+              }
+
+              static long varint(byte[] d, int[] pos) {
+                  long value = 0;
+                  for (int shift = 0; shift < 64; shift += 7) {
+                      byte b = d[pos[0]++];
+                      value |= (long) (b & 0x7F) << shift;
+                      if (b >= 0) break;
+                  }
+                  return value;
+              }
+
 
               void received(String id, byte[] d) {
                   say(id + ": " + hex(d));
@@ -267,10 +336,14 @@ jobs:
                       if (control && d[2] == 0 && d.length >= 6) {
                           expected = (d[4] & 0xFF) | ((d[5] & 0xFF) << 8);
                           received = 0;
+                          reply.reset();
                           send("16186f01", new byte[]{0, 0, 1, 1, 0, 0});
-                      } else if (!control && expected > 0 && ++received == expected) {
+                      } else if (!control && expected > 0 && d.length >= 2) {
+                          reply.write(d, 2, d.length - 2);
+                          if (++received < expected) return;
                           expected = 0;
                           send("16186f01", new byte[]{0, 0, 1, 0, 0, 0});
+                          say("Decoded: " + decode(reply.toByteArray()));
                       }
                   }
               }
