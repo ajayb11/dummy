@@ -40,8 +40,8 @@ jobs:
                   applicationId 'com.ajay.watchlog'
                   minSdk 26
                   targetSdk 34
-                  versionCode 4
-                  versionName '0.4'
+                  versionCode 5
+                  versionName '0.5'
               }
           }
           EOF
@@ -70,12 +70,6 @@ jobs:
                       </intent-filter>
                   </activity>
                   <service android:name=".WatchService" android:exported="false" android:foregroundServiceType="connectedDevice"/>
-                  <service android:name=".Listener" android:exported="true"
-                           android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
-                      <intent-filter>
-                          <action android:name="android.service.notification.NotificationListenerService"/>
-                      </intent-filter>
-                  </service>
               </application>
           </manifest>
           EOF
@@ -529,8 +523,6 @@ jobs:
                   add("Battery", () -> watch.request(33, "battery"));
                   add("Sync time", watch::syncTime);
                   add("Send test notification", () -> watch.notifyWatch("WhatsApp", "com.whatsapp", "Test", "Hello from Watch Log"));
-                  add("Choose apps to forward", this::chooseApps);
-                  add("Allow notification access", () -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
                   add("Live stats ON", () -> watch.live(true));
                   add("Live stats OFF", () -> watch.live(false));
                   add("Health index", watch::healthIndex);
@@ -587,29 +579,6 @@ jobs:
                   Watch.get(this).connect();
               }
 
-              void chooseApps() {
-                  PackageManager pm = getPackageManager();
-                  Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-                  TreeMap<String, String> apps = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-                  for (ResolveInfo r : pm.queryIntentActivities(launcher, 0)) {
-                      String pkg = r.activityInfo.packageName;
-                      if (!pkg.equals(getPackageName())) apps.put(r.loadLabel(pm) + " (" + pkg + ")", pkg);
-                  }
-                  SharedPreferences prefs = getSharedPreferences("watch", MODE_PRIVATE);
-                  Set<String> chosen = new HashSet<>(prefs.getStringSet("apps", new HashSet<>()));
-                  String[] names = apps.keySet().toArray(new String[0]);
-                  boolean[] ticked = new boolean[names.length];
-                  for (int i = 0; i < names.length; i++) ticked[i] = chosen.contains(apps.get(names[i]));
-                  new AlertDialog.Builder(this)
-                          .setTitle("Forward these apps")
-                          .setMultiChoiceItems(names, ticked, (dialog, i, on) -> {
-                              if (on) chosen.add(apps.get(names[i]));
-                              else chosen.remove(apps.get(names[i]));
-                          })
-                          .setPositiveButton("Save", (dialog, i) -> prefs.edit().putStringSet("apps", chosen).apply())
-                          .setNegativeButton("Cancel", null)
-                          .show();
-              }
           }
           EOF
 
@@ -644,44 +613,6 @@ jobs:
           }
           EOF
 
-          cat > app/src/main/java/com/ajay/watchlog/Listener.java <<'EOF'
-          package com.ajay.watchlog;
-
-          import android.app.Notification;
-          import android.content.pm.PackageManager;
-          import android.os.Bundle;
-          import android.service.notification.NotificationListenerService;
-          import android.service.notification.StatusBarNotification;
-          import java.util.*;
-
-          public class Listener extends NotificationListenerService {
-              String last = "";
-
-              @Override
-              public void onNotificationPosted(StatusBarNotification sbn) {
-                  String pkg = sbn.getPackageName();
-                  Set<String> apps = getSharedPreferences("watch", MODE_PRIVATE).getStringSet("apps", new HashSet<>());
-                  Notification n = sbn.getNotification();
-                  if (!apps.contains(pkg) || sbn.isOngoing() || (n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
-                  Bundle extras = n.extras;
-                  CharSequence title = extras.getCharSequence(Notification.EXTRA_TITLE);
-                  CharSequence text = extras.getCharSequence(Notification.EXTRA_TEXT);
-                  if (title == null && text == null) return;
-                  String key = pkg + "|" + title + "|" + text;
-                  if (key.equals(last)) return;
-                  last = key;
-                  String name = pkg;
-                  try {
-                      PackageManager pm = getPackageManager();
-                      name = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
-                  } catch (PackageManager.NameNotFoundException ignored) {
-                  }
-                  String app = name;
-                  Watch watch = Watch.get(this);
-                  watch.handler.post(() -> watch.notifyWatch(app, pkg, title, text));
-              }
-          }
-          EOF
       - name: Build
         run: gradle :app:assembleDebug
       - uses: actions/upload-artifact@v4
