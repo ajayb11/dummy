@@ -1,0 +1,234 @@
+name: Build APK
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create app source
+        run: |
+          mkdir -p app/src/main/java/com/ajay/watchlog
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.ajay.watchlog'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.ajay.watchlog'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '0.1'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
+              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30"/>
+              <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation"/>
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+              <application android:label="Watch Log" android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/ajay/watchlog/MainActivity.java <<'EOF'
+          package com.ajay.watchlog;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.bluetooth.*;
+          import android.bluetooth.le.*;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.os.*;
+          import android.widget.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              static final String ADDRESS = "D6:25:12:22:3C:AD";
+              static final UUID SERVICE = UUID.fromString("16186f00-0000-1000-8000-00807f9b34fb");
+              static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
+
+              TextView log;
+              BluetoothLeScanner scanner;
+              BluetoothGatt gatt;
+              final Handler handler = new Handler(Looper.getMainLooper());
+              final ArrayDeque<BluetoothGattCharacteristic> pending = new ArrayDeque<>();
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setFitsSystemWindows(true);
+                  Button connect = new Button(this);
+                  connect.setText("Connect to watch");
+                  connect.setOnClickListener(v -> start());
+                  Button copy = new Button(this);
+                  copy.setText("Copy log");
+                  copy.setOnClickListener(v -> ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+                          .setPrimaryClip(ClipData.newPlainText("log", log.getText())));
+                  log = new TextView(this);
+                  log.setTextIsSelectable(true);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(log);
+                  root.addView(connect);
+                  root.addView(copy);
+                  root.addView(scroll);
+                  setContentView(root);
+              }
+
+              void say(String s) {
+                  runOnUiThread(() -> log.append(s + "\n"));
+              }
+
+              void start() {
+                  String[] perms = Build.VERSION.SDK_INT >= 31
+                          ? new String[]{Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT}
+                          : new String[]{Manifest.permission.ACCESS_FINE_LOCATION};
+                  for (String p : perms) {
+                      if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
+                          requestPermissions(perms, 1);
+                          say("Allow the permission, then tap Connect again.");
+                          return;
+                      }
+                  }
+                  BluetoothAdapter adapter = ((BluetoothManager) getSystemService(BLUETOOTH_SERVICE)).getAdapter();
+                  if (adapter == null || !adapter.isEnabled()) {
+                      say("Turn Bluetooth on first.");
+                      return;
+                  }
+                  stopScan();
+                  handler.removeCallbacksAndMessages(null);
+                  if (gatt != null) { gatt.close(); gatt = null; }
+                  scanner = adapter.getBluetoothLeScanner();
+                  say("Searching...");
+                  scanner.startScan(scanCallback);
+                  handler.postDelayed(() -> {
+                      stopScan();
+                      say("Watch not found. Disconnect nRF Connect and NoiseFit, then retry.");
+                  }, 15000);
+              }
+
+              void stopScan() {
+                  if (scanner != null) {
+                      scanner.stopScan(scanCallback);
+                      scanner = null;
+                  }
+              }
+
+              final ScanCallback scanCallback = new ScanCallback() {
+                  @Override
+                  public void onScanResult(int type, ScanResult result) {
+                      if (scanner == null || !ADDRESS.equals(result.getDevice().getAddress())) return;
+                      stopScan();
+                      handler.removeCallbacksAndMessages(null);
+                      say("Found. Connecting...");
+                      gatt = result.getDevice().connectGatt(MainActivity.this, false, gattCallback,
+                              BluetoothDevice.TRANSPORT_LE);
+                  }
+              };
+
+              final BluetoothGattCallback gattCallback = new BluetoothGattCallback() {
+                  @Override
+                  public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
+                      say("Connection state " + newState + ", status " + status);
+                      if (newState == BluetoothProfile.STATE_CONNECTED) {
+                          if (!g.requestMtu(247)) g.discoverServices();
+                      }
+                  }
+
+                  @Override
+                  public void onMtuChanged(BluetoothGatt g, int mtu, int status) {
+                      g.discoverServices();
+                  }
+
+                  @Override
+                  public void onServicesDiscovered(BluetoothGatt g, int status) {
+                      BluetoothGattService service = g.getService(SERVICE);
+                      if (service == null) {
+                          say("Service 16186f00 not found.");
+                          return;
+                      }
+                      pending.clear();
+                      pending.addAll(service.getCharacteristics());
+                      listenNext(g);
+                  }
+
+                  @Override
+                  public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor d, int status) {
+                      say("Listening " + shortId(d.getCharacteristic()) + ", status " + status);
+                      listenNext(g);
+                  }
+
+                  @Override
+                  public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
+                      StringBuilder hex = new StringBuilder();
+                      for (byte b : c.getValue()) hex.append(String.format("%02X ", b & 0xFF));
+                      say(shortId(c) + ": " + hex);
+                  }
+              };
+
+              void listenNext(BluetoothGatt g) {
+                  BluetoothGattCharacteristic c = pending.poll();
+                  if (c == null) {
+                      say("Ready. Waiting for data...");
+                      return;
+                  }
+                  BluetoothGattDescriptor d = c.getDescriptor(CCCD);
+                  if (d == null) {
+                      listenNext(g);
+                      return;
+                  }
+                  g.setCharacteristicNotification(c, true);
+                  d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                  g.writeDescriptor(d);
+              }
+
+              static String shortId(BluetoothGattCharacteristic c) {
+                  return c.getUuid().toString().substring(0, 8);
+              }
+
+              @Override
+              protected void onDestroy() {
+                  stopScan();
+                  handler.removeCallbacksAndMessages(null);
+                  if (gatt != null) gatt.close();
+                  super.onDestroy();
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: watch-log-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
